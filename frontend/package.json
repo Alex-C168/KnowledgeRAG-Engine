@@ -1,0 +1,29 @@
+{
+  "name": "knowledgerag-engine",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vue-tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "test:e2e": "playwright test",
+    "pw:codegen": "playwright codegen http://127.0.0.1:5173"
+  },
+  "dependencies": {
+    "@lucide/vue": "^1.23.0",
+    "@vicons/ionicons5": "^0.13.0",
+    "@vitejs/plugin-vue": "^5.2.0",
+    "cytoscape": "^3.34.0",
+    "naive-ui": "^2.44.1",
+    "vite": "^6.0.0",
+    "vue": "^3.5.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.61.1",
+    "@types/cytoscape": "^3.21.9",
+    "typescript": "^5.6.0",
+    "unplugin-vue-components": "^32.1.0",
+    "vue-tsc": "^2.1.10"
+  }
+}
