@@ -31,3 +31,9 @@ graphrag_workspace/logs/
 Thumbs.db
 
 *.log
+
+# --- 面试文档：不纳入版本库（仅本地保留）---
+面试题*.md
+**/面试题*.md
+interview*.md
+**/interview*.md
