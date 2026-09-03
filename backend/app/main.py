@@ -5,9 +5,11 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from backend.app.api.v1 import router as v1_router
 from backend.app.core.config import get_settings
+from backend.app.core.logging_config import configure_logging
 
 
 settings = get_settings()
+configure_logging(settings.data_dir / "logs")
 
 app = FastAPI(title=settings.app_name, version="0.1.0")
 app.add_middleware(

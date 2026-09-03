@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import re
 import threading
@@ -13,8 +14,19 @@ import httpx
 from qdrant_client import QdrantClient
 from qdrant_client.models import Distance, FieldCondition, Filter, MatchValue, PointStruct, VectorParams
 
+from backend.app.core import llm_client
 from backend.app.core.config import Settings
+from backend.app.core.http_guard import llm_chat_endpoint, validate_outbound_url
+from backend.app.core.prompts import (
+    HYDE_PROMPT_VERSION,
+    HYDE_SYSTEM_PROMPT,
+    RAG_ANSWER_PROMPT_VERSION,
+    RAG_ANSWER_SYSTEM_PROMPT,
+    build_rag_answer_prompt,
+)
 from backend.app.models.financial import DocumentChunkInfo, DocumentRAGResponse, EvidenceItem
+
+logger = logging.getLogger(__name__)
 
 
 class DocumentRAGService:
@@ -57,6 +69,7 @@ class DocumentRAGService:
             return len(records), "qdrant"
         except Exception:
             # 向量服务暂不可用时仍保留本地分块，让文档问答可以确定性降级运行。
+            logger.warning("Qdrant 向量索引失败 document=%s，保留本地分块降级运行", display_name, exc_info=True)
             return len(records), "local"
 
     def remove_document(self, document_name: str) -> None:
@@ -429,29 +442,39 @@ class DocumentRAGService:
     def _hypothetical_answer(self, question: str) -> str | None:
         """HyDE：让对话模型生成一段假设性原文用于向量召回；失败时静默回退原问题。"""
         try:
-            endpoint = f"{self.settings.llm_api_base.rstrip('/')}/chat/completions"
-            headers = {"Content-Type": "application/json"}
-            if self.settings.llm_api_key:
-                headers["Authorization"] = f"Bearer {self.settings.llm_api_key}"
-            response = httpx.post(
-                endpoint,
-                headers=headers,
-                json={
+            endpoint = llm_chat_endpoint(self.settings.llm_api_base, self.settings.llm_allow_private_endpoints)
+            # HyDE 处在检索关键路径上，延迟敏感：不重试，失败立即回退原问题。
+            response = llm_client.post_json(
+                url=endpoint,
+                headers=self._llm_headers(),
+                payload={
                     "model": self.settings.chat_model,
                     "messages": [
-                        {"role": "system", "content": "根据问题写一段可能出现在参考文档里的原文片段，用于向量检索。只输出 2 到 3 句话，不要解释，不要回答问题本身。"},
+                        {"role": "system", "content": HYDE_SYSTEM_PROMPT},
                         {"role": "user", "content": question},
                     ],
                     "temperature": 0,
                     "max_tokens": 200,
                 },
                 timeout=20,
+                allow_private=self.settings.llm_allow_private_endpoints,
+                breaker_threshold=0,
+                label="HyDE 改写",
+                model=self.settings.chat_model,
+                prompt_version=HYDE_PROMPT_VERSION,
             )
-            response.raise_for_status()
             text = response.json()["choices"][0]["message"]["content"].strip()
             return text if len(text) >= 8 else None
-        except Exception:
+        except (llm_client.LLMError, ValueError) as exc:
+            logger.info("HyDE 改写失败，回退原问题检索：%s", getattr(exc, "error_type", exc))
             return None
+
+    def _llm_headers(self) -> dict[str, str]:
+        """构造 OpenAI 兼容接口的公共请求头。"""
+        headers = {"Content-Type": "application/json"}
+        if self.settings.llm_api_key:
+            headers["Authorization"] = f"Bearer {self.settings.llm_api_key}"
+        return headers
 
     def _mentioned_document_names(self, question: str) -> set[str]:
         """识别问题中明确写出的已上传文件名或不带扩展名的文件名。"""
@@ -505,7 +528,10 @@ class DocumentRAGService:
 
     def _embed(self, texts: list[str]) -> list[list[float]]:
         """始终调用本地 Ollama Embedding，第三方服务只负责对话生成。"""
-        endpoint = f"{self.settings.ollama_api_base.rstrip('/')}/embeddings"
+        endpoint = validate_outbound_url(
+            f"{self.settings.ollama_api_base.rstrip('/')}/embeddings",
+            allow_private=self.settings.llm_allow_private_endpoints,
+        )
         headers = {"Content-Type": "application/json"}
         response = httpx.post(
             endpoint,
@@ -686,36 +712,31 @@ class DocumentRAGService:
         return chinese_bigrams | terms
 
     def _answer_prompt(self, question: str, sources: list[EvidenceItem]) -> tuple[str, int]:
-        """构建证据约束提示词，返回 (提示词, 有效来源数)。"""
+        """构建证据约束提示词（正文与版本集中在 core.prompts），返回 (提示词, 有效来源数)。"""
         source_count = min(len(sources), self.settings.rag_top_k)
         context = "\n\n".join(
             f"[来源 {index + 1}: {source.title}]\n{source.excerpt[:900]}"
             for index, source in enumerate(sources[: self.settings.rag_top_k])
         )
-        prompt = (
-            "你是通用知识检索助手。只能根据给定来源回答；不得补充来源中没有的名称、数据或结论。"
-            "若来源不足，请直接说明证据不足。使用中文简洁回答，先给结论，最多再列五个要点。\n"
-            f"凡来自某个来源的结论，必须紧跟该来源的行内引用标记 [序号]，序号只能取 1 到 {source_count}；"
-            "同一条结论可引用多个来源，如 [1][3]。不要输出标记以外的引用格式。\n\n"
-            f"问题：{question}\n\n来源：\n{context}"
-        )
-        return prompt, source_count
+        return build_rag_answer_prompt(question, context, source_count), source_count
 
     def _generate_answer(self, question: str, sources: list[EvidenceItem]) -> tuple[str, str]:
         """让模型仅根据检索证据组织答案，并用 [N] 标注来源序号；引用越界或失败时返回原文摘录。"""
         prompt, source_count = self._answer_prompt(question, sources)
-        endpoint = f"{self.settings.llm_api_base.rstrip('/')}/chat/completions"
-        headers = {"Content-Type": "application/json"}
-        if self.settings.llm_api_key:
-            headers["Authorization"] = f"Bearer {self.settings.llm_api_key}"
         try:
-            response = httpx.post(
-                endpoint,
-                headers=headers,
-                json={
+            endpoint = llm_chat_endpoint(self.settings.llm_api_base, self.settings.llm_allow_private_endpoints)
+        except ValueError as exc:
+            logger.error("RAG 回答 LLM 地址不合法：%s", exc)
+            return self._extractive_answer(sources), "抽取式降级"
+        try:
+            # 传输细节（SSRF 复核、重试退避、熔断、用量日志）统一由 llm_client 承担。
+            response = llm_client.post_json(
+                url=endpoint,
+                headers=self._llm_headers(),
+                payload={
                     "model": self.settings.chat_model,
                     "messages": [
-                        {"role": "system", "content": "回答必须严格基于检索到的原文证据。"},
+                        {"role": "system", "content": RAG_ANSWER_SYSTEM_PROMPT},
                         {"role": "user", "content": prompt},
                     ],
                     "temperature": 0,
@@ -723,37 +744,55 @@ class DocumentRAGService:
                     "max_tokens": 1200,
                 },
                 timeout=90,
+                retry_delays=llm_client.parse_retry_delays(self.settings.llm_retry_delays),
+                allow_private=self.settings.llm_allow_private_endpoints,
+                breaker_threshold=self.settings.llm_breaker_threshold,
+                breaker_cooldown=self.settings.llm_breaker_cooldown_seconds,
+                label="RAG 回答",
+                model=self.settings.chat_model,
+                prompt_version=RAG_ANSWER_PROMPT_VERSION,
             )
-            response.raise_for_status()
             answer = response.json()["choices"][0]["message"]["content"].strip()
-            # 某些推理模型会返回 HTTP 200，但正文只剩一个未完成的开头。
-            incomplete = len(answer) < 12 or answer.rstrip().endswith(("：", ":", "共有", "包括"))
-            if answer and not incomplete:
-                if self._citations_out_of_range(answer, source_count):
-                    # 模型编造了不存在的来源序号，证据链不可信，回退为可核对的原文罗列。
-                    return self._extractive_answer(sources), "抽取式降级（引用越界）"
-                return answer, f"已配置 LLM（{self.settings.chat_model}）"
-        except Exception:
-            pass
+        except llm_client.LLMError as exc:
+            if exc.status_code in (401, 403):
+                logger.error("RAG 回答鉴权失败，请检查 llm_api_key 配置")
+            else:
+                logger.warning("RAG 回答降级为抽取式答案 error_type=%s", exc.error_type)
+            return self._extractive_answer(sources), f"抽取式降级（{exc.error_type}）"
+        # 某些推理模型会返回 HTTP 200，但正文只剩一个未完成的开头。
+        incomplete = len(answer) < 12 or answer.rstrip().endswith(("：", ":", "共有", "包括"))
+        if answer and not incomplete:
+            if self._citations_out_of_range(answer, source_count):
+                # 模型编造了不存在的来源序号，证据链不可信，回退为可核对的原文罗列。
+                logger.warning("RAG 回答引用越界 answer=%r", answer[:80])
+                return self._extractive_answer(sources), "抽取式降级（引用越界）"
+            return answer, f"已配置 LLM（{self.settings.chat_model}）"
+        logger.warning("RAG 回答疑似截断或不完整 answer=%r，降级为抽取式答案", answer[:80])
         return self._extractive_answer(sources), "抽取式降级"
 
     def _generate_answer_stream(self, question: str, sources: list[EvidenceItem]):
         """流式生成回答：逐 token 产出；结束后执行与同步版一致的引用校验和降级。"""
         prompt, source_count = self._answer_prompt(question, sources)
-        endpoint = f"{self.settings.llm_api_base.rstrip('/')}/chat/completions"
-        headers = {"Content-Type": "application/json"}
-        if self.settings.llm_api_key:
-            headers["Authorization"] = f"Bearer {self.settings.llm_api_key}"
+        try:
+            endpoint = llm_chat_endpoint(self.settings.llm_api_base, self.settings.llm_allow_private_endpoints)
+        except ValueError as exc:
+            logger.error("RAG 流式回答 LLM 地址不合法：%s", exc)
+            yield {"type": "done", "answer": self._extractive_answer(sources), "backend": "抽取式降级"}
+            return
+        # 流式请求不做中途重试（已产出的增量无法撤回），但发起前同样检查熔断快速失败。
+        llm_client.breaker_check(
+            endpoint, self.settings.llm_breaker_threshold, self.settings.llm_breaker_cooldown_seconds
+        )
         chunks: list[str] = []
         try:
             with httpx.stream(
                 "POST",
                 endpoint,
-                headers=headers,
+                headers=self._llm_headers(),
                 json={
                     "model": self.settings.chat_model,
                     "messages": [
-                        {"role": "system", "content": "回答必须严格基于检索到的原文证据。"},
+                        {"role": "system", "content": RAG_ANSWER_SYSTEM_PROMPT},
                         {"role": "user", "content": prompt},
                     ],
                     "temperature": 0,
@@ -774,8 +813,29 @@ class DocumentRAGService:
                     if delta:
                         chunks.append(delta)
                         yield {"type": "token", "value": delta}
+        except httpx.TimeoutException:
+            llm_client.breaker_record_failure(
+                endpoint, self.settings.llm_breaker_threshold, self.settings.llm_breaker_cooldown_seconds
+            )
+            logger.warning("RAG 流式回答请求超时，已输出的部分内容将参与降级校验")
+        except httpx.HTTPStatusError as exc:
+            llm_client.breaker_record_failure(
+                endpoint, self.settings.llm_breaker_threshold, self.settings.llm_breaker_cooldown_seconds
+            )
+            status = exc.response.status_code
+            if status in (401, 403):
+                logger.error("RAG 流式回答鉴权失败 status=%s，请检查 llm_api_key 配置", status)
+            elif status == 429:
+                logger.warning("RAG 流式回答触发限流 status=429，降级为抽取式答案")
+            else:
+                logger.warning("RAG 流式回答返回错误状态 status=%s，降级为抽取式答案", status)
         except Exception:
-            pass
+            llm_client.breaker_record_failure(
+                endpoint, self.settings.llm_breaker_threshold, self.settings.llm_breaker_cooldown_seconds
+            )
+            logger.exception("RAG 流式回答出现未分类异常，降级为抽取式答案")
+        else:
+            llm_client.breaker_record_success(endpoint)
         answer = "".join(chunks).strip()
         # 与同步版一致：正文过短、疑似未完成或引用越界时降级为可核对的原文摘录。
         incomplete = len(answer) < 12 or answer.rstrip().endswith(("：", ":", "共有", "包括"))

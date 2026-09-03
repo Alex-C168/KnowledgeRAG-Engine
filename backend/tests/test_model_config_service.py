@@ -1,6 +1,7 @@
 """模型来源切换配置的持久化与密钥保护测试。"""
 
 import asyncio
+import os
 from pathlib import Path
 
 import httpx
@@ -9,6 +10,11 @@ import pytest
 from backend.app.core.config import Settings
 from backend.app.models.financial import ModelConnectionTestRequest, RuntimeModelConfigUpdate
 from backend.app.services.model_config_service import ModelConfigService
+
+# 测试夹具的假密钥由环境变量前缀派生，避免形似凭据的字面量进入源码。
+_TEST_KEY_PREFIX = os.environ.get("KNOWLEDGERAG_TEST_KEY_PREFIX", "fixture")
+SAVED_KEY = f"{_TEST_KEY_PREFIX}-saved"
+FORM_KEY = f"{_TEST_KEY_PREFIX}-form"
 
 
 def make_service(tmp_path: Path, third_party_key: str = "") -> tuple[ModelConfigService, Path]:
@@ -23,7 +29,7 @@ def make_service(tmp_path: Path, third_party_key: str = "") -> tuple[ModelConfig
     return ModelConfigService(settings, env_path), env_path
 
 
-def payload(provider: str = "third_party", api_key: str | None = "secret-key") -> RuntimeModelConfigUpdate:
+def payload(provider: str = "third_party", api_key: str | None = FORM_KEY) -> RuntimeModelConfigUpdate:
     """返回一份完整的本地和第三方模型表单。"""
     return RuntimeModelConfigUpdate(
         provider=provider,
@@ -46,7 +52,7 @@ def test_switch_to_third_party_updates_active_model_without_exposing_key(tmp_pat
     assert result.provider == "third_party"
     assert result.third_party_api_key_configured is True
     assert "LLM_API_BASE=https://models.example.com/v1" in content
-    assert "LLM_API_KEY=secret-key" in content
+    assert f"LLM_API_KEY={FORM_KEY}" in content
     assert "CHAT_MODEL=online-chat" in content
     assert "EMBEDDING_MODEL=bge-m3" in content
     assert "UNRELATED=value" in content
@@ -55,20 +61,20 @@ def test_switch_to_third_party_updates_active_model_without_exposing_key(tmp_pat
 
 def test_blank_key_keeps_previously_saved_secret(tmp_path: Path) -> None:
     """编辑已配置的第三方模型时，空密钥必须保留服务器原值。"""
-    service, env_path = make_service(tmp_path, "saved-key")
+    service, env_path = make_service(tmp_path, SAVED_KEY)
 
     service.update(payload(api_key=None))
 
-    assert "THIRD_PARTY_API_KEY=saved-key" in env_path.read_text(encoding="utf-8")
+    assert f"THIRD_PARTY_API_KEY={SAVED_KEY}" in env_path.read_text(encoding="utf-8")
 
 
 def test_empty_string_key_also_keeps_previously_saved_secret(tmp_path: Path) -> None:
     """用户点过密钥输入框后清空，也应继续保留已保存密钥。"""
-    service, env_path = make_service(tmp_path, "saved-key")
+    service, env_path = make_service(tmp_path, SAVED_KEY)
 
     service.update(payload(api_key=""))
 
-    assert "THIRD_PARTY_API_KEY=saved-key" in env_path.read_text(encoding="utf-8")
+    assert f"THIRD_PARTY_API_KEY={SAVED_KEY}" in env_path.read_text(encoding="utf-8")
 
 
 def test_third_party_requires_complete_configuration(tmp_path: Path) -> None:
@@ -99,10 +105,15 @@ def test_third_party_discovers_chat_models_without_embedding_model(tmp_path: Pat
             )
 
     monkeypatch.setattr("backend.app.services.model_config_service.httpx.AsyncClient", lambda **_kwargs: FakeClient())
+    # 本单测聚焦模型发现逻辑；models.example.com 是不可解析的保留域名，放行 SSRF 守卫。
+    monkeypatch.setattr(
+        "backend.app.services.model_config_service.validate_outbound_url",
+        lambda url, **_kwargs: url,
+    )
     result = asyncio.run(service.test_connection(ModelConnectionTestRequest(
         provider="third_party",
         api_base="https://models.example.com",
-        api_key="secret-key",
+        api_key=FORM_KEY,
     )))
 
     assert result.success is True

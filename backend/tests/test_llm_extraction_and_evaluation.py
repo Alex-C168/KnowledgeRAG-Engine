@@ -3,7 +3,10 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from backend.app.core.config import Settings
+from backend.app.core.http_guard import llm_chat_endpoint, validate_outbound_url
 from backend.app.services.document_rag_service import DocumentRAGService
 from backend.app.services.evaluation_service import GoldenCase, RetrievalEvaluationService
 from backend.app.services.financial_graph_service import FinancialGraphService
@@ -136,6 +139,33 @@ def test_evaluation_report_measures_recall_citations_and_degradation(tmp_path: P
     assert report.degrade_rate == 0.5
     assert report.citation_validity == 1.0
     assert 0.0 <= report.keyword_recall <= 1.0
+
+
+def test_parse_relation_rows_supports_object_array_and_fence() -> None:
+    """v2 提示词的 {"relations": [...]} 对象、裸数组与围栏包裹形态都能解析。"""
+    parse = FinancialGraphService._parse_relation_rows
+    assert parse('{"relations": [{"source": "a", "target": "b"}]}') == [{"source": "a", "target": "b"}]
+    assert parse('```json\n[{"source": "a", "target": "b"}]\n```') == [{"source": "a", "target": "b"}]
+    assert parse("模型输出了一段解释文字") == []
+    assert parse('{"relations": null}') == []
+
+
+def test_outbound_url_guard_blocks_metadata_and_allows_local_ollama() -> None:
+    """SSRF 基线：本机 Ollama 可用；云元数据与非法协议被阻断。"""
+    assert llm_chat_endpoint("http://localhost:11434/v1/") == "http://localhost:11434/v1/chat/completions"
+    assert validate_outbound_url("http://192.168.1.10:8000/v1")
+    with pytest.raises(ValueError):
+        validate_outbound_url("http://169.254.169.254/latest/meta-data/")
+    with pytest.raises(ValueError):
+        validate_outbound_url("ftp://example.com/v1")
+
+
+def test_outbound_url_guard_can_deny_private_endpoints() -> None:
+    """接云端模型时关闭私网放行，环回/私网地址被拒绝。"""
+    with pytest.raises(ValueError):
+        validate_outbound_url("http://127.0.0.1:11434/v1", allow_private=False)
+    with pytest.raises(ValueError):
+        validate_outbound_url("http://192.168.1.10:8000/v1", allow_private=False)
 
 
 def test_evaluation_loads_golden_set_from_disk(tmp_path: Path) -> None:

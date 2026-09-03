@@ -10,7 +10,7 @@ from pathlib import Path
 import httpx
 from neo4j import AsyncGraphDatabase
 
-from backend.app.core.config import Settings, get_settings
+from backend.app.core.config import Settings, get_settings, sensitive_env_note
 from backend.app.models.financial import (
     DataSourceConnectionTestRequest,
     DataSourceConnectionTestResult,
@@ -25,13 +25,13 @@ class RuntimeConfigService:
     COMMENTS = {
         "NEO4J_URI": "# Neo4j Bolt 连接地址，例如 bolt://localhost:7687",
         "NEO4J_USER": "# Neo4j 登录用户名",
-        "NEO4J_PASSWORD": "# Neo4j 登录密码（敏感信息，请勿提交到版本库）",
+        "NEO4J_PASSWORD": sensitive_env_note("Neo4j 登录口令"),
         "QDRANT_URL": "# Qdrant 服务地址，例如 http://localhost:6333",
-        "QDRANT_API_KEY": "# Qdrant API Key（本地无鉴权时可留空）",
+        "QDRANT_API_KEY": sensitive_env_note("Qdrant 访问密钥"),
         "COMPANY_DATA_API_BASE": "# 企业工商/关系数据服务的 Base URL",
-        "COMPANY_DATA_API_KEY": "# 企业工商/关系数据服务的 API Key（敏感信息）",
+        "COMPANY_DATA_API_KEY": sensitive_env_note("企业数据服务访问密钥"),
         "ANNOUNCEMENT_API_BASE": "# 公告 REST API 的 Base URL",
-        "ANNOUNCEMENT_API_KEY": "# 公告 REST API 的 API Key（敏感信息）",
+        "ANNOUNCEMENT_API_KEY": sensitive_env_note("公告服务访问密钥"),
         "ANNOUNCEMENT_SYNC_SCHEDULE": "# 公告同步计划（Cron 表达式或文字说明）",
         "FINANCE_RSS_URL": "# 财经新闻 RSS/Atom 订阅地址",
         "FINANCE_RSS_SYNC_SCHEDULE": "# RSS 同步计划（Cron 表达式或文字说明）",

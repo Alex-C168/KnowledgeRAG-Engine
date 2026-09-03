@@ -1,0 +1,113 @@
+{
+  "_说明": "RAG 评测标注集（仓库内置版）：每条用例 = 问题 + 检索范围 + 期望证据关键词，关键词必须能在相关分块原文中逐字找到。运行 data/evaluation/golden_set.json 不存在时自动回退到本文件。请按自己实际上传的语料维护；新增/修改提示词或检索逻辑后运行 python scripts/run_rag_evaluation.py 观察指标变化。",
+  "cases": [
+    {
+      "question": "星辰科技的主控芯片由哪家公司独家供应？",
+      "knowledge_base_id": "kb-52483a7d189a",
+      "document_names": [],
+      "expected_keywords": ["星辉半导体"]
+    },
+    {
+      "question": "星辰科技持有星辉半导体多少股份？",
+      "knowledge_base_id": "kb-52483a7d189a",
+      "document_names": [],
+      "expected_keywords": ["12.5%"]
+    },
+    {
+      "question": "天枢X3的显示模组由哪家公司供应？",
+      "knowledge_base_id": "kb-52483a7d189a",
+      "document_names": [],
+      "expected_keywords": ["京东方"]
+    },
+    {
+      "question": "星辉半导体生产芯片所需的硅片采购自哪里？",
+      "knowledge_base_id": "kb-52483a7d189a",
+      "document_names": [],
+      "expected_keywords": ["沪硅产业"]
+    },
+    {
+      "question": "宏远精密持有哪些公司的股份？",
+      "knowledge_base_id": "kb-52483a7d189a",
+      "document_names": [],
+      "expected_keywords": ["华芯微电子"]
+    },
+    {
+      "question": "星辰科技的外壳与结构件由哪些供应商负责？",
+      "knowledge_base_id": "kb-52483a7d189a",
+      "document_names": [],
+      "expected_keywords": ["宏远精密", "海达金属"]
+    },
+    {
+      "question": "光刻胶来自哪家供应商？",
+      "knowledge_base_id": "kb-52483a7d189a",
+      "document_names": [],
+      "expected_keywords": ["南大光电"]
+    },
+    {
+      "question": "华龙控股的实际控制人是谁？",
+      "knowledge_base_id": "kb-52483a7d189a",
+      "document_names": [],
+      "expected_keywords": ["林建国"]
+    },
+    {
+      "question": "林建国通过什么主体持有华龙控股股权？",
+      "knowledge_base_id": "kb-52483a7d189a",
+      "document_names": [],
+      "expected_keywords": ["龙盛投资"]
+    },
+    {
+      "question": "华龙控股持有华龙地产多少股份？",
+      "knowledge_base_id": "kb-52483a7d189a",
+      "document_names": [],
+      "expected_keywords": ["75%"]
+    },
+    {
+      "question": "国能基金持有华龙能源多少股份？",
+      "knowledge_base_id": "kb-52483a7d189a",
+      "document_names": [],
+      "expected_keywords": ["20%"]
+    },
+    {
+      "question": "瑞康资本持有哪些公司的股份？",
+      "knowledge_base_id": "kb-52483a7d189a",
+      "document_names": [],
+      "expected_keywords": ["华龙生物制药"]
+    },
+    {
+      "question": "峰能科技收购了哪家公司？",
+      "knowledge_base_id": "kb-52483a7d189a",
+      "document_names": [],
+      "expected_keywords": ["东方风电"]
+    },
+    {
+      "question": "峰能科技收购东方风电的交易总对价是多少？",
+      "knowledge_base_id": "kb-52483a7d189a",
+      "document_names": [],
+      "expected_keywords": ["86亿元"]
+    },
+    {
+      "question": "峰能科技的长期风机叶片供应商是谁？",
+      "knowledge_base_id": "kb-52483a7d189a",
+      "document_names": [],
+      "expected_keywords": ["中材科技"]
+    },
+    {
+      "question": "东方风电的主要客户包括哪些公司？",
+      "knowledge_base_id": "kb-52483a7d189a",
+      "document_names": [],
+      "expected_keywords": ["国家电投", "华能集团"]
+    },
+    {
+      "question": "东方风电原总经理收购后担任何种职务？",
+      "knowledge_base_id": "kb-52483a7d189a",
+      "document_names": [],
+      "expected_keywords": ["刘向东"]
+    },
+    {
+      "question": "瑞信能源基金在峰能科技收购案中提供什么支持？",
+      "knowledge_base_id": "kb-52483a7d189a",
+      "document_names": [],
+      "expected_keywords": ["额外担保"]
+    }
+  ]
+}

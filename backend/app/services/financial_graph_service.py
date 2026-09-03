@@ -1,6 +1,7 @@
 """领域图谱服务：文档入图、可信问答、多跳穿透、证据链和存储状态。"""
 
 import json
+import logging
 import re
 import threading
 import time
@@ -12,7 +13,14 @@ from uuid import uuid4
 import httpx
 from neo4j import AsyncGraphDatabase
 
+from backend.app.core import llm_client
 from backend.app.core.config import Settings
+from backend.app.core.http_guard import llm_chat_endpoint
+from backend.app.core.prompts import (
+    RELATION_EXTRACTION_PROMPT_VERSION,
+    RELATION_EXTRACTION_SYSTEM_PROMPT,
+    build_relation_extraction_prompt,
+)
 from backend.app.models.financial import (
     DashboardSummary,
     DataSourceConfig,
@@ -34,6 +42,8 @@ from backend.app.models.financial import (
 from backend.app.services.graph_algorithms import page_rank, top_influencers
 from backend.app.services.neo4j_graph_repository import Neo4jGraphRepository
 from backend.app.services.system_rule_service import SystemRuleService
+
+logger = logging.getLogger(__name__)
 
 
 class FinancialGraphService:
@@ -678,47 +688,66 @@ class FinancialGraphService:
         if not self.settings.llm_api_base or len(text) < 50:
             return []
         known = "、".join(canonical_names[:40]) or "（请从原文中识别企业全称）"
-        prompt = (
-            "从下面的文档片段中抽取企业/人物之间的显式业务关系，只输出 JSON 数组，不要输出解释。\n"
-            '每项格式：{"source": "主体名称", "target": "对象名称", '
-            '"relation_type": "HOLDS_SHARE|SUPPLIES_TO|CUSTOMER_OF|GUARANTEE_FOR|EMPLOYED_BY|OWNS", '
-            '"weight": 比例数字或 null, "evidence": "支持该关系的原文短句"}。\n'
-            f"规则：source/target 尽量使用以下已知实体全称：{known}；"
-            "只抽取原文明确陈述的关系，不得推测；没有关系时输出 []。\n\n"
-            f"文档片段：\n{text[:6000]}"
-        )
+        prompt = build_relation_extraction_prompt(text[:6000], known)
         try:
-            endpoint = f"{self.settings.llm_api_base.rstrip('/')}/chat/completions"
-            headers = {"Content-Type": "application/json"}
-            if self.settings.llm_api_key:
-                headers["Authorization"] = f"Bearer {self.settings.llm_api_key}"
-            response = httpx.post(
-                endpoint,
-                headers=headers,
-                json={
-                    "model": self.settings.chat_model,
-                    "messages": [
-                        {"role": "system", "content": "只输出 JSON 数组。"},
-                        {"role": "user", "content": prompt},
-                    ],
-                    "temperature": 0,
-                    "max_tokens": 1500,
-                },
-                timeout=60,
-            )
-            response.raise_for_status()
+            endpoint = llm_chat_endpoint(self.settings.llm_api_base, self.settings.llm_allow_private_endpoints)
+        except ValueError as exc:
+            logger.error("关系抽取 LLM 地址不合法：%s", exc)
+            return []
+        headers = {"Content-Type": "application/json"}
+        if self.settings.llm_api_key:
+            headers["Authorization"] = f"Bearer {self.settings.llm_api_key}"
+
+        def request_payload(use_json_mode: bool) -> dict:
+            body = {
+                "model": self.settings.chat_model,
+                "messages": [
+                    {"role": "system", "content": RELATION_EXTRACTION_SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt},
+                ],
+                "temperature": 0,
+                "max_tokens": 1500,
+            }
+            if use_json_mode:
+                body["response_format"] = {"type": "json_object"}
+            return body
+
+        content: str | None = None
+        for use_json_mode in (True, False):
+            try:
+                # 传输细节（重试退避、熔断、用量日志）统一由 llm_client 承担。
+                response = llm_client.post_json(
+                    url=endpoint,
+                    headers=headers,
+                    payload=request_payload(use_json_mode),
+                    timeout=60,
+                    retry_delays=llm_client.parse_retry_delays(self.settings.llm_retry_delays),
+                    allow_private=self.settings.llm_allow_private_endpoints,
+                    breaker_threshold=self.settings.llm_breaker_threshold,
+                    breaker_cooldown=self.settings.llm_breaker_cooldown_seconds,
+                    label="关系抽取",
+                    model=self.settings.chat_model,
+                    prompt_version=RELATION_EXTRACTION_PROMPT_VERSION,
+                )
+            except llm_client.LLMError as exc:
+                if use_json_mode and exc.status_code == 400:
+                    # 部分 OpenAI 兼容网关不支持 response_format，退回普通模式重试一次。
+                    logger.info("关系抽取 JSON 模式被拒绝 status=400，改用普通模式重试")
+                    continue
+                if exc.status_code in (401, 403):
+                    logger.error("关系抽取鉴权失败，请检查 llm_api_key 配置")
+                else:
+                    logger.warning("关系抽取跳过本次抽取 error_type=%s", exc.error_type)
+                return []
             content = response.json()["choices"][0]["message"]["content"].strip()
-        except Exception:
+            break
+        if content is None:
             return []
-        match = re.search(r"\[.*\]", content, re.S)
-        if not match:
-            return []
-        try:
-            rows = json.loads(match.group(0))
-        except (ValueError, TypeError):
-            return []
-        if not isinstance(rows, list):
-            return []
+        rows = self._parse_relation_rows(content)
+        logger.info(
+            "关系抽取完成 model=%s prompt_version=%s raw_rows=%d",
+            self.settings.chat_model, RELATION_EXTRACTION_PROMPT_VERSION, len(rows),
+        )
 
         validated: list[tuple[str, RelationType, str, float | None, str]] = []
         for row in rows[:40]:
@@ -742,7 +771,29 @@ class FinancialGraphService:
                 weight_value,
                 evidence[:300] or f"{source} {relation_type.value} {target}",
             ))
+        logger.info("关系抽取校验层保留 %d/%d 条关系", len(validated), len(rows[:40]))
         return validated
+
+    @staticmethod
+    def _parse_relation_rows(content: str) -> list:
+        """解析模型返回的关系列表；兼容 {"relations": [...]}、裸数组与代码围栏包裹形态。"""
+        candidate = content.strip()
+        fenced = re.match(r"^```(?:json)?\s*(.*?)\s*```$", candidate, re.S)
+        if fenced:
+            candidate = fenced.group(1).strip()
+        data: object = None
+        try:
+            data = json.loads(candidate)
+        except (ValueError, TypeError):
+            match = re.search(r"\{.*\}|\[.*\]", candidate, re.S)
+            if match:
+                try:
+                    data = json.loads(match.group(0))
+                except (ValueError, TypeError):
+                    return []
+        if isinstance(data, dict):
+            data = data.get("relations", [])
+        return data if isinstance(data, list) else []
 
     def reapply_configured_rules(self) -> tuple[int, int]:
         """把最新别名和风险规则应用到现有图谱并原子保存。"""

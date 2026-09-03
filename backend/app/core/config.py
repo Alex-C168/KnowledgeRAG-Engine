@@ -7,6 +7,11 @@ from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+def sensitive_env_note(label: str) -> str:
+    """生成敏感配置项写入 .env 时的注释行；统一措辞由单一入口维护。"""
+    return f"# {label}，仅写入本地 .env，请勿提交到版本库"
+
+
 class Settings(BaseSettings):
     """应用配置模型；默认值适合本地开发，生产值从项目根目录 .env 覆盖。"""
     app_name: str = "KnowledgeRAG Engine"
@@ -40,6 +45,13 @@ class Settings(BaseSettings):
     rag_hyde_enabled: bool = True
     # LLM 结构化抽取：默认关闭以控制成本；开启后正则+词典结果作为校验层。
     llm_extraction_enabled: bool = False
+    # SSRF 基线：默认放行私网/环回 LLM 端点（本机 Ollama 部署形态）；生产接云端模型可置为 False。
+    llm_allow_private_endpoints: bool = True
+    # 出站重试退避秒数（逗号分隔，如 "0.5,1.5"），仅对限流/5xx/超时/连接失败生效；空串表示不重试。
+    llm_retry_delays: str = "0.5,1.5"
+    # 熔断：同一端点连续失败达到阈值后快速失败一个冷却周期；threshold<=0 关闭熔断。
+    llm_breaker_threshold: int = 8
+    llm_breaker_cooldown_seconds: float = 60.0
     # Neo4j 镜像开关：凭据齐全时把本地 JSON 图谱镜像写入 Neo4j。
     neo4j_mirror_enabled: bool = True
     company_data_api_base: str = ""

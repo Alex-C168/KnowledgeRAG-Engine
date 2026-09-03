@@ -7,14 +7,21 @@
 from __future__ import annotations
 
 import json
+import logging
 import time
 from pathlib import Path
 
 from pydantic import BaseModel, Field
 
 from backend.app.core.config import Settings
+from backend.app.core.prompts import RAG_ANSWER_PROMPT_VERSION
 from backend.app.models.financial import DocumentRAGResponse
 from backend.app.services.document_rag_service import DocumentRAGService
+
+logger = logging.getLogger(__name__)
+
+# 仓库内置标注集：随版本库分发；data/evaluation/golden_set.json 不存在时（如全新克隆）兜底。
+DEFAULT_GOLDEN_SET_PATH = Path(__file__).resolve().parents[2] / "tests" / "data" / "golden_set.json"
 
 
 class GoldenCase(BaseModel):
@@ -51,6 +58,8 @@ class EvaluationReport(BaseModel):
     citation_validity: float | None
     degrade_rate: float
     average_duration_ms: int
+    # 评测时使用的 RAG 提示词版本，用于把指标变化归因到提示词变更。
+    prompt_version: str | None = None
     cases: list[EvaluationCaseResult] = Field(default_factory=list)
 
 
@@ -62,9 +71,19 @@ class RetrievalEvaluationService:
         self.rag_service = rag_service or DocumentRAGService(settings)
 
     def load_golden_set(self, path: Path | None = None) -> list[GoldenCase]:
-        """读取标注集 JSON；默认路径为 data/evaluation/golden_set.json。"""
-        target = path or self.settings.data_dir / "evaluation" / "golden_set.json"
-        rows = json.loads(target.read_text(encoding="utf-8"))
+        """读取标注集 JSON；默认路径 data/evaluation/golden_set.json，缺失时回退仓库内置标注集。
+
+        兼容两种格式：裸用例数组，或带 "_说明" 元数据的 {"cases": [...]} 模板结构。
+        显式传入 path 时文件必须存在，不做回退。
+        """
+        if path is not None:
+            rows = json.loads(path.read_text(encoding="utf-8"))
+        else:
+            default_path = self.settings.data_dir / "evaluation" / "golden_set.json"
+            target = default_path if default_path.exists() else DEFAULT_GOLDEN_SET_PATH
+            rows = json.loads(target.read_text(encoding="utf-8"))
+        if isinstance(rows, dict):
+            rows = rows.get("cases", [])
         return [GoldenCase.model_validate(row) for row in rows]
 
     def run(self, cases: list[GoldenCase]) -> EvaluationReport:
@@ -77,6 +96,7 @@ class RetrievalEvaluationService:
                     case.question, case.knowledge_base_id, case.document_names or None,
                 )
             except Exception:
+                logger.exception("评测用例执行异常 question=%s", case.question)
                 response = DocumentRAGResponse(answer="评测执行异常", generation_backend="error")
             duration_ms = int((time.perf_counter() - started) * 1000)
             results.append(self._evaluate_case(case, response, duration_ms))
@@ -93,6 +113,7 @@ class RetrievalEvaluationService:
             ),
             degrade_rate=round(sum(1 for item in results if item.degraded) / total, 4),
             average_duration_ms=int(sum(item.duration_ms for item in results) / total),
+            prompt_version=RAG_ANSWER_PROMPT_VERSION,
             cases=results,
         )
 

@@ -16,6 +16,9 @@ frontend/.env
 data/
 storage/
 logs/
+# 仓库内置评测标注集需要随版本库分发，例外于上面的 data/ 规则
+!backend/tests/data/
+!backend/tests/data/golden_set.json
 graphrag_workspace/output/
 graphrag_workspace/cache/
 graphrag_workspace/logs/

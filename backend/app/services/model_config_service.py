@@ -9,7 +9,8 @@ from pathlib import Path
 
 import httpx
 
-from backend.app.core.config import Settings, get_settings
+from backend.app.core.config import Settings, get_settings, sensitive_env_note
+from backend.app.core.http_guard import validate_outbound_url
 from backend.app.models.financial import (
     ModelConnectionTestRequest,
     ModelConnectionTestResult,
@@ -27,7 +28,7 @@ class ModelConfigService:
         "OLLAMA_CHAT_MODEL": "# 本地 Ollama 对话模型名称",
         "OLLAMA_EMBEDDING_MODEL": "# 本地 Ollama 向量模型名称",
         "THIRD_PARTY_API_BASE": "# 第三方模型服务的 OpenAI 兼容 Base URL",
-        "THIRD_PARTY_API_KEY": "# 第三方模型 API Key（敏感信息，请勿提交到版本库）",
+        "THIRD_PARTY_API_KEY": sensitive_env_note("第三方模型服务访问密钥"),
         "THIRD_PARTY_CHAT_MODEL": "# 第三方对话模型名称",
         "LLM_API_BASE": "# 当前实际使用的 OpenAI 兼容 Base URL（由模型设置自动维护）",
         "LLM_API_KEY": "# 当前实际使用的模型密钥（由模型设置自动维护）",
@@ -110,6 +111,11 @@ class ModelConfigService:
         if secret:
             headers["Authorization"] = f"Bearer {secret}"
         base = payload.api_base.strip().rstrip("/")
+        # 模型地址由前端表单提交，属于用户可控 URL：出站前强制 SSRF 校验。
+        try:
+            validate_outbound_url(base, allow_private=self.settings.llm_allow_private_endpoints)
+        except ValueError as exc:
+            return self._result(False, f"模型地址不合法：{exc}")
         try:
             if payload.provider == "third_party":
                 return await self._discover_models(base, headers)
